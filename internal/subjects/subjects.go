@@ -15,6 +15,10 @@ const (
 	DefaultStatusPattern = "status.%s"
 	// DefaultHealthPattern is the standard health routing pattern.
 	DefaultHealthPattern = "health.%s"
+	// DefaultStatePattern is the standard state routing pattern.
+	DefaultStatePattern = "state.%s"
+	// DefaultStateGetPattern is the standard state get routing pattern.
+	DefaultStateGetPattern = "state.get.%s"
 )
 
 // Patterns contains all subject patterns used by routing helpers.
@@ -24,6 +28,8 @@ type Patterns struct {
 	ResultPattern    string
 	StatusPattern    string
 	HealthPattern    string
+	StatePattern     string
+	StateGetPattern  string
 }
 
 // Config contains optional subject-pattern overrides.
@@ -33,6 +39,8 @@ type Config struct {
 	ResultPattern    string
 	StatusPattern    string
 	HealthPattern    string
+	StatePattern     string
+	StateGetPattern  string
 }
 
 // DefaultPatterns returns the default routing patterns.
@@ -43,6 +51,8 @@ func DefaultPatterns() Patterns {
 		ResultPattern:    DefaultResultPattern,
 		StatusPattern:    DefaultStatusPattern,
 		HealthPattern:    DefaultHealthPattern,
+		StatePattern:     DefaultStatePattern,
+		StateGetPattern:  DefaultStateGetPattern,
 	}
 }
 
@@ -65,24 +75,46 @@ func PatternsFromConfig(cfg Config) (Patterns, error) {
 	if cfg.HealthPattern != "" {
 		p.HealthPattern = cfg.HealthPattern
 	}
+	if cfg.StatePattern != "" {
+		p.StatePattern = cfg.StatePattern
+	}
+	if cfg.StateGetPattern != "" {
+		p.StateGetPattern = cfg.StateGetPattern
+	}
 
-	if err := validatePattern("configure_pattern", p.ConfigurePattern, 1); err != nil {
-		return Patterns{}, err
-	}
-	if err := validatePattern("action_pattern", p.ActionPattern, 2); err != nil {
-		return Patterns{}, err
-	}
-	if err := validatePattern("result_pattern", p.ResultPattern, 1); err != nil {
-		return Patterns{}, err
-	}
-	if err := validatePattern("status_pattern", p.StatusPattern, 1); err != nil {
-		return Patterns{}, err
-	}
-	if err := validatePattern("health_pattern", p.HealthPattern, 1); err != nil {
+	if err := validatePatterns(p); err != nil {
 		return Patterns{}, err
 	}
 
 	return p, nil
+}
+
+func validatePatterns(p Patterns) error {
+	checks := []struct {
+		name  string
+		value string
+		verbs int
+	}{
+		{"configure_pattern", p.ConfigurePattern, 1},
+		{"action_pattern", p.ActionPattern, 2},
+		{"result_pattern", p.ResultPattern, 1},
+		{"status_pattern", p.StatusPattern, 1},
+		{"health_pattern", p.HealthPattern, 1},
+		{"state_pattern", p.StatePattern, 1},
+		{"state_get_pattern", p.StateGetPattern, 1},
+	}
+
+	seen := make(map[string]string, len(checks))
+	for _, c := range checks {
+		if err := validatePattern(c.name, c.value, c.verbs); err != nil {
+			return err
+		}
+		if prev, exists := seen[c.value]; exists {
+			return validationError("validate_subject_pattern", fmt.Sprintf("subject pattern conflict: %s and %s cannot both use %q", prev, c.name, c.value))
+		}
+		seen[c.value] = c.name
+	}
+	return nil
 }
 
 // Builder centralizes subject generation for publish and subscribe paths.
@@ -92,19 +124,7 @@ type Builder struct {
 
 // NewBuilder creates a Builder with validated patterns.
 func NewBuilder(patterns Patterns) (*Builder, error) {
-	if err := validatePattern("configure_pattern", patterns.ConfigurePattern, 1); err != nil {
-		return nil, err
-	}
-	if err := validatePattern("action_pattern", patterns.ActionPattern, 2); err != nil {
-		return nil, err
-	}
-	if err := validatePattern("result_pattern", patterns.ResultPattern, 1); err != nil {
-		return nil, err
-	}
-	if err := validatePattern("status_pattern", patterns.StatusPattern, 1); err != nil {
-		return nil, err
-	}
-	if err := validatePattern("health_pattern", patterns.HealthPattern, 1); err != nil {
+	if err := validatePatterns(patterns); err != nil {
 		return nil, err
 	}
 
@@ -158,4 +178,20 @@ func (b *Builder) HealthSubject(target string) (string, error) {
 		return "", err
 	}
 	return fmt.Sprintf(b.patterns.HealthPattern, target), nil
+}
+
+// StateSubject builds the periodic state subject for a target.
+func (b *Builder) StateSubject(target string) (string, error) {
+	if err := ValidateTarget(target); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf(b.patterns.StatePattern, target), nil
+}
+
+// StateGetSubject builds the on-demand state get subject for a target.
+func (b *Builder) StateGetSubject(target string) (string, error) {
+	if err := ValidateTarget(target); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf(b.patterns.StateGetPattern, target), nil
 }

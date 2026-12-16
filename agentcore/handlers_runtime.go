@@ -1,6 +1,7 @@
 package agentcore
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Telecominfraproject/olg-nats-agent-core/internal/registry"
+	"github.com/Telecominfraproject/olg-nats-agent-core/internal/subjects"
 	"github.com/nats-io/nats.go"
 )
 
@@ -177,6 +179,86 @@ func (c *Client) registerStatusHandler(target string, handler StatusHandler, opt
 
 	if err := c.activateAfterRegistrationLocked(snapshot.ID, "register_status_handler"); err != nil {
 		c.rollbackRegistrationLocked(snapshot.ID, "register_status_handler_rollback")
+		return err
+	}
+	return nil
+}
+
+func (c *Client) registerStateHandler(target string, handler StateHandler, opts ...SubscriptionOption) error {
+	if handler == nil {
+		return validationError("register_state_handler", "state handler is required")
+	}
+	subject, err := c.subjects.StateSubject(target)
+	if err != nil {
+		return toPublicError(err)
+	}
+	subOpts, err := resolveSubscriptionOptions(opts...)
+	if err != nil {
+		return err
+	}
+
+	c.subMu.Lock()
+	defer c.subMu.Unlock()
+
+	snapshot, err := c.subscriptions.Add(registry.AddSpec{
+		Kind:       registry.KindState,
+		Target:     target,
+		Subject:    subject,
+		QueueGroup: subOpts.QueueGroup,
+		Callback:   c.bindStateCallback(target, handler),
+	})
+	if err != nil {
+		return toPublicError(err)
+	}
+	c.syncSubscriptionHealth()
+
+	c.logDebug("registered state handler", "target", target, "subject", subject, "queue_group", subOpts.QueueGroup, "registration_id", snapshot.ID)
+	if c.options.metrics != nil {
+		c.options.metrics.IncSubscribe(string(registry.KindState), subject, "registered")
+	}
+
+	if err := c.activateAfterRegistrationLocked(snapshot.ID, "register_state_handler"); err != nil {
+		c.rollbackRegistrationLocked(snapshot.ID, "register_state_handler_rollback")
+		return err
+	}
+	return nil
+}
+
+func (c *Client) registerStateGetHandler(target string, handler StateGetHandler, opts ...SubscriptionOption) error {
+	if handler == nil {
+		return validationError("register_state_get_handler", "state get handler is required")
+	}
+	subject, err := c.subjects.StateGetSubject(target)
+	if err != nil {
+		return toPublicError(err)
+	}
+	subOpts, err := resolveSubscriptionOptions(opts...)
+	if err != nil {
+		return err
+	}
+
+	c.subMu.Lock()
+	defer c.subMu.Unlock()
+
+	snapshot, err := c.subscriptions.Add(registry.AddSpec{
+		Kind:       registry.KindStateGet,
+		Target:     target,
+		Subject:    subject,
+		QueueGroup: subOpts.QueueGroup,
+		Callback:   c.bindStateGetCallback(target, handler),
+	})
+	if err != nil {
+		return toPublicError(err)
+	}
+	c.syncSubscriptionHealth()
+
+	c.logDebug("registered state get handler", "target", target, "subject", subject, "queue_group", subOpts.QueueGroup, "registration_id", snapshot.ID)
+	if c.options.metrics != nil {
+		c.options.metrics.IncSubscribe(string(registry.KindStateGet), subject, "registered")
+	}
+
+	if err := c.activateAfterRegistrationLocked(snapshot.ID, "register_state_get_handler"); err != nil {
+		c.rollbackRegistrationLocked(snapshot.ID, "register_state_get_handler_rollback")
 		return err
 	}
 	return nil
@@ -401,6 +483,10 @@ func (c *Client) createSubscriptionForRecord(rec registry.ActivationRecord, op s
 		return c.subscribeResult(rec.Subject, rec.QueueGroup, rec.Callback, flush)
 	case registry.KindStatus:
 		return c.subscribeStatus(rec.Subject, rec.QueueGroup, rec.Callback, flush)
+	case registry.KindState:
+		return c.subscribeState(rec.Subject, rec.QueueGroup, rec.Callback, flush)
+	case registry.KindStateGet:
+		return c.subscribeStateGet(rec.Subject, rec.QueueGroup, rec.Callback, flush)
 	default:
 		return nil, &Error{
 			Code:      CodeValidation,
@@ -513,6 +599,28 @@ func (c *Client) onSessionReconnected() {
 	}
 }
 
+func (c *Client) onSessionDisconnected() {
+	if !c.callbacksEnabled.Load() {
+		return
+	}
+	c.logWarn("session disconnected")
+
+	if c.options.disconnectHandler != nil {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					err := fmt.Errorf("disconnect handler panicked: %v", r)
+					c.logError("disconnect handler panicked", "error", err)
+					if c.options.errorSink != nil {
+						c.options.errorSink(err)
+					}
+				}
+			}()
+			c.options.disconnectHandler()
+		}()
+	}
+}
+
 func (c *Client) onSessionClosed() {
 	c.callbacksEnabled.Store(false)
 	c.cancelHandlerContext()
@@ -547,6 +655,14 @@ func (c *Client) subscribeResult(subject, queueGroup string, callback nats.MsgHa
 
 func (c *Client) subscribeStatus(subject, queueGroup string, callback nats.MsgHandler, flush bool) (*nats.Subscription, error) {
 	return c.subscribeInternal("subscribe_status", string(registry.KindStatus), subject, queueGroup, callback, flush)
+}
+
+func (c *Client) subscribeState(subject, queueGroup string, callback nats.MsgHandler, flush bool) (*nats.Subscription, error) {
+	return c.subscribeInternal("subscribe_state", string(registry.KindState), subject, queueGroup, callback, flush)
+}
+
+func (c *Client) subscribeStateGet(subject, queueGroup string, callback nats.MsgHandler, flush bool) (*nats.Subscription, error) {
+	return c.subscribeInternal("subscribe_state_get", string(registry.KindStateGet), subject, queueGroup, callback, flush)
 }
 
 func (c *Client) subscribeInternal(op, kind, subject, queueGroup string, callback nats.MsgHandler, flush bool) (*nats.Subscription, error) {
@@ -733,6 +849,242 @@ func (c *Client) bindStatusCallback(handler StatusHandler) nats.MsgHandler {
 	}
 }
 
+func (c *Client) bindStateCallback(target string, handler StateHandler) nats.MsgHandler {
+	return func(msg *nats.Msg) {
+		if !c.callbacksEnabled.Load() {
+			return
+		}
+		if msg == nil {
+			c.logWarn("dropping nil state message")
+			if c.options.metrics != nil {
+				c.options.metrics.IncSubscribe(string(registry.KindState), "", "decode_failed")
+			}
+			return
+		}
+		started := time.Now()
+		payload, err := decodeStateEnvelopeWithLimit("decode_state_envelope", msg.Data, c.stateWireLimitValue(), c.stateInnerPayloadLimit())
+		if err != nil {
+			c.logWarn("dropping state message after decode/validate failure", "subject", msg.Subject, "error", err)
+			if c.options.metrics != nil {
+				c.options.metrics.IncSubscribe(string(registry.KindState), msg.Subject, "decode_failed")
+			}
+			return
+		}
+		if payload.Target != target {
+			c.logWarn("dropping state message with mismatched target", "subject", msg.Subject, "expected_target", target, "actual_target", payload.Target)
+			if c.options.metrics != nil {
+				c.options.metrics.IncSubscribe(string(registry.KindState), msg.Subject, "target_mismatch")
+			}
+			return
+		}
+		if err := c.callStateHandler(handler, payload); err != nil {
+			c.logError("state handler returned error", "subject", msg.Subject, "error", err)
+			if c.options.metrics != nil {
+				c.options.metrics.IncSubscribe(string(registry.KindState), msg.Subject, "handler_failed")
+			}
+			return
+		}
+		if c.options.metrics != nil {
+			c.options.metrics.ObserveHandlerLatency(string(registry.KindState), msg.Subject, time.Since(started))
+		}
+	}
+}
+
+func (c *Client) bindStateGetCallback(target string, handler StateGetHandler) nats.MsgHandler {
+	return func(msg *nats.Msg) {
+		if !c.callbacksEnabled.Load() {
+			return
+		}
+		if msg == nil {
+			c.logWarn("dropping nil state get message")
+			return
+		}
+		if msg.Reply == "" {
+			c.logWarn("dropping state get message without reply subject", "subject", msg.Subject)
+			return
+		}
+
+		select {
+		case c.stateGetSem <- struct{}{}:
+			// worker slot acquired
+		default:
+			c.logWarn("state get worker pool saturated, replying service_busy", "target", target, "subject", msg.Subject)
+			if c.options.metrics != nil {
+				c.options.metrics.IncSubscribe(string(registry.KindStateGet), msg.Subject, "service_busy")
+			}
+			reply := StateGetReply{
+				Version: "1.0",
+				Target:  target,
+				Error: &StateGetWireError{
+					Code:    CodeServiceBusy,
+					Message: "All state collection workers are occupied",
+				},
+			}
+			if data, err := json.Marshal(reply); err == nil {
+				if nc, err := c.session.Connection(); err == nil {
+					_ = nc.Publish(msg.Reply, data)
+				}
+			}
+			return
+		}
+
+		go func() {
+			defer func() {
+				<-c.stateGetSem
+			}()
+
+			started := time.Now()
+			timeout := c.stateGetTimeout
+			if timeout <= 0 {
+				timeout = 3 * time.Second
+			}
+			ctx, cancel := context.WithTimeout(c.handlerContext(), timeout)
+			defer cancel()
+
+			type handlerResult struct {
+				env StateEnvelope
+				err error
+			}
+			done := make(chan handlerResult, 1)
+
+			go func() {
+				var env StateEnvelope
+				var handlerErr error
+				defer func() {
+					if recovered := recover(); recovered != nil {
+						handlerErr = fmt.Errorf("state get handler panicked: %v", recovered)
+						c.logError("state get handler panicked", "target", target, "error", handlerErr)
+						if c.options.metrics != nil {
+							c.options.metrics.IncSubscribe(string(registry.KindStateGet), msg.Subject, "handler_panic")
+						}
+					}
+					done <- handlerResult{env: env, err: handlerErr}
+				}()
+				env, handlerErr = handler(ctx)
+			}()
+
+			var res handlerResult
+			timedOut := false
+			select {
+			case res = <-done:
+			case <-ctx.Done():
+				// Retain the worker slot until the underlying handler terminates
+				// so blocked handlers cannot cause unbounded goroutine creation.
+				defer func() {
+					<-done
+				}()
+				if ctx.Err() == context.DeadlineExceeded {
+					timedOut = true
+				} else {
+					res.err = ctx.Err()
+				}
+			}
+
+			env := res.env
+			handlerErr := res.err
+
+			var reply StateGetReply
+			if timedOut || ctx.Err() == context.DeadlineExceeded {
+				c.logWarn("state collection timed out", "target", target, "subject", msg.Subject)
+				reply = StateGetReply{
+					Version: "1.0",
+					Target:  target,
+					Error: &StateGetWireError{
+						Code:    CodeCollectionTimeout,
+						Message: "state collection exceeded 3s execution deadline",
+					},
+				}
+				if c.options.metrics != nil {
+					c.options.metrics.IncSubscribe(string(registry.KindStateGet), msg.Subject, "timeout")
+				}
+			} else if handlerErr != nil {
+				c.logError("state collection failed", "target", target, "subject", msg.Subject, "error", handlerErr)
+				reply = StateGetReply{
+					Version: "1.0",
+					Target:  target,
+					Error: &StateGetWireError{
+						Code:    CodeCollectionFailed,
+						Message: handlerErr.Error(),
+					},
+				}
+				if c.options.metrics != nil {
+					c.options.metrics.IncSubscribe(string(registry.KindStateGet), msg.Subject, "handler_failed")
+				}
+			} else {
+				if env.Version == "" {
+					env.Version = "1.0"
+				}
+				if env.Target == "" {
+					env.Target = target
+				}
+				if env.Timestamp.IsZero() {
+					env.Timestamp = c.options.now().UTC()
+				}
+				if valErr := validateStateEnvelopeWithLimit("state_get", env, c.stateInnerPayloadLimit()); valErr != nil || env.Target != target {
+					if valErr == nil {
+						valErr = validationError("state_get", fmt.Sprintf("target %q does not match expected %q", env.Target, target))
+					}
+					c.logError("state collection returned invalid envelope", "target", target, "subject", msg.Subject, "error", valErr)
+					reply = StateGetReply{
+						Version: "1.0",
+						Target:  target,
+						Error: &StateGetWireError{
+							Code:    CodeCollectionFailed,
+							Message: valErr.Error(),
+						},
+					}
+					if c.options.metrics != nil {
+						c.options.metrics.IncSubscribe(string(registry.KindStateGet), msg.Subject, "handler_failed")
+					}
+				} else {
+					reply = StateGetReply{
+						Version: "1.0",
+						Target:  target,
+						State:   &env,
+					}
+				}
+			}
+
+			var nc *nats.Conn
+			if c.session != nil {
+				nc, _ = c.session.Connection()
+			}
+			limit := c.effectiveStateWireLimit(nc)
+			wasStateReply := reply.State != nil
+			data, fellBack, err := marshalBoundedStateGetReply(target, reply, limit)
+			if err != nil {
+				c.logError("failed to encode bounded state get reply", "target", target, "subject", msg.Subject, "limit_bytes", limit, "error", err)
+				return
+			}
+			if fellBack {
+				c.logError("state get reply exceeded wire limit; sent bounded error fallback", "target", target, "subject", msg.Subject, "size_bytes", len(data), "limit_bytes", limit)
+				if wasStateReply && c.options.metrics != nil {
+					c.options.metrics.IncSubscribe(string(registry.KindStateGet), msg.Subject, "handler_failed")
+				}
+			} else if wasStateReply && c.options.metrics != nil {
+				c.options.metrics.IncSubscribe(string(registry.KindStateGet), msg.Subject, "success")
+				c.options.metrics.ObserveHandlerLatency(string(registry.KindStateGet), msg.Subject, time.Since(started))
+			}
+
+			if c.publishStateReply != nil {
+				c.publishStateReply(msg.Reply, data)
+				return
+			}
+			if nc == nil {
+				var connErr error
+				nc, connErr = c.session.Connection()
+				if connErr != nil {
+					c.logError("failed to get connection to publish state get reply", "target", target, "error", connErr)
+					return
+				}
+			}
+			if err := nc.Publish(msg.Reply, data); err != nil {
+				c.logWarn("failed to publish state get reply", "target", target, "reply_subject", msg.Reply, "error", err)
+			}
+		}()
+	}
+}
+
 func (c *Client) callConfigureHandler(handler ConfigureHandler, msg ConfigureNotification) (err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -793,6 +1145,21 @@ func (c *Client) callStatusHandler(handler StatusHandler, msg StatusEnvelope) (e
 	return handler(c.handlerContext(), msg)
 }
 
+func (c *Client) callStateHandler(handler StateHandler, msg StateEnvelope) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = &Error{
+				Code:      CodeSubscribeFailed,
+				Op:        "dispatch_state_handler",
+				Message:   "state handler panicked",
+				Retryable: false,
+				Err:       fmt.Errorf("panic: %v", recovered),
+			}
+		}
+	}()
+	return handler(c.handlerContext(), msg)
+}
+
 func decodeConfigureNotification(op string, data []byte) (ConfigureNotification, error) {
 	var msg ConfigureNotification
 	if err := decodePayload(op, data, &msg); err != nil {
@@ -835,6 +1202,124 @@ func decodeStatusEnvelope(op string, data []byte) (StatusEnvelope, error) {
 		return StatusEnvelope{}, err
 	}
 	return msg, nil
+}
+
+func decodeStateEnvelope(op string, data []byte) (StateEnvelope, error) {
+	return decodeStateEnvelopeWithLimit(op, data, maxStateWireSize, maxStatePayloadSize)
+}
+
+func decodeStateEnvelopeWithLimit(op string, data []byte, maxWire, maxInner int) (StateEnvelope, error) {
+	if len(data) > maxWire {
+		return StateEnvelope{}, validationError(op, fmt.Sprintf("state envelope exceeds %d-byte wire limit", maxWire))
+	}
+	var msg StateEnvelope
+	if err := decodePayload(op, data, &msg); err != nil {
+		return StateEnvelope{}, err
+	}
+	if err := validateStateEnvelopeWithLimit(op, msg, maxInner); err != nil {
+		return StateEnvelope{}, err
+	}
+	return msg, nil
+}
+
+const maxStateErrorMessageBytes = 1024
+
+func truncateErrorMessage(msg string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(msg) <= maxBytes {
+		return msg
+	}
+	const suffix = "..."
+	if maxBytes <= len(suffix) {
+		return msg[:maxBytes]
+	}
+	return msg[:maxBytes-len(suffix)] + suffix
+}
+
+func marshalBoundedStateGetReply(target string, reply StateGetReply, limit int) ([]byte, bool, error) {
+	if reply.Error != nil {
+		reply.Error.Message = truncateErrorMessage(reply.Error.Message, maxStateErrorMessageBytes)
+	}
+	data, err := json.Marshal(reply)
+	if err != nil {
+		return nil, false, err
+	}
+	if limit <= 0 || len(data) <= limit {
+		return data, false, nil
+	}
+
+	fallbackMsg := fmt.Sprintf("serialized state reply (%d bytes) exceeds %d-byte wire limit", len(data), limit)
+	if reply.State == nil {
+		fallbackMsg = fmt.Sprintf("serialized error reply (%d bytes) exceeds %d-byte wire limit", len(data), limit)
+	}
+	fallback := StateGetReply{
+		Version: "1.0",
+		Target:  target,
+		Error: &StateGetWireError{
+			Code:    CodeCollectionFailed,
+			Message: truncateErrorMessage(fallbackMsg, maxStateErrorMessageBytes),
+		},
+	}
+	fbData, err := json.Marshal(fallback)
+	if err != nil {
+		return nil, true, err
+	}
+	if len(fbData) > limit {
+		fallback.Error.Message = "reply exceeds wire limit"
+		fbData, err = json.Marshal(fallback)
+		if err != nil {
+			return nil, true, err
+		}
+		if len(fbData) > limit {
+			return nil, true, fmt.Errorf("fallback state reply (%d bytes) exceeds wire limit (%d bytes)", len(fbData), limit)
+		}
+	}
+	return fbData, true, nil
+}
+
+func decodeStateGetReply(data []byte) (StateEnvelope, error) {
+	return decodeStateGetReplyWithLimit(data, "", maxStateWireSize, maxStatePayloadSize)
+}
+
+func decodeStateGetReplyWithLimit(data []byte, expectedTarget string, maxWire, maxInner int) (StateEnvelope, error) {
+	if len(data) == 0 || len(data) > maxWire {
+		return StateEnvelope{}, ErrMalformedStateGetReply
+	}
+	var reply StateGetReply
+	if err := json.Unmarshal(data, &reply); err != nil {
+		return StateEnvelope{}, ErrMalformedStateGetReply
+	}
+	if reply.Version != "1.0" || subjects.ValidateTarget(reply.Target) != nil {
+		return StateEnvelope{}, ErrMalformedStateGetReply
+	}
+	if expectedTarget != "" && reply.Target != expectedTarget {
+		return StateEnvelope{}, ErrMalformedStateGetReply
+	}
+	if (reply.State == nil && reply.Error == nil) || (reply.State != nil && reply.Error != nil) {
+		return StateEnvelope{}, ErrMalformedStateGetReply
+	}
+	if reply.Error != nil {
+		if strings.TrimSpace(reply.Error.Code) == "" {
+			return StateEnvelope{}, ErrMalformedStateGetReply
+		}
+		return StateEnvelope{}, &StateGetError{
+			Code:    reply.Error.Code,
+			Message: reply.Error.Message,
+		}
+	}
+	if reply.State == nil {
+		return StateEnvelope{}, ErrMalformedStateGetReply
+	}
+	env := *reply.State
+	if err := validateStateEnvelopeWithLimit("decode_state_get_reply", env, maxInner); err != nil {
+		return StateEnvelope{}, ErrMalformedStateGetReply
+	}
+	if env.Target != reply.Target {
+		return StateEnvelope{}, ErrMalformedStateGetReply
+	}
+	return env, nil
 }
 
 func decodePayload(op string, data []byte, out any) error {
@@ -976,6 +1461,50 @@ func validateStatusEnvelope(op string, msg StatusEnvelope) error {
 		return err
 	}
 	return optionalJSON(op, "payload", msg.Payload)
+}
+
+// State size contract:
+//   - maxStateWireSize (1 MiB) limits the complete serialized NATS message
+//     (StateEnvelope on state.<target> and StateGetReply on state.get.<target> replies).
+//   - maxStatePayloadSize (1 MiB - 4 KiB) limits the inner StateEnvelope.Payload JSON,
+//     reserving 4 KiB for envelope and reply wrapper overhead so valid payloads fit
+//     within maxStateWireSize and NATS's default 1 MiB max_payload.
+const (
+	stateWrapperOverhead = 4096
+	maxStateWireSize     = 1024 * 1024 // 1 MiB minimum & default
+	maxStatePayloadSize  = maxStateWireSize - stateWrapperOverhead
+)
+
+func validateStateEnvelope(op string, msg StateEnvelope) error {
+	return validateStateEnvelopeWithLimit(op, msg, maxStatePayloadSize)
+}
+
+func validateStateEnvelopeWithLimit(op string, msg StateEnvelope, maxInner int) error {
+	if err := requiredString(op, "version", msg.Version); err != nil {
+		return err
+	}
+	if msg.Version != "1.0" {
+		return validationError(op, "version must be 1.0")
+	}
+	if err := requiredString(op, "target", msg.Target); err != nil {
+		return err
+	}
+	if err := subjects.ValidateTarget(msg.Target); err != nil {
+		return validationError(op, err.Error())
+	}
+	if err := optionalString(op, "uuid", msg.UUID); err != nil {
+		return err
+	}
+	if err := requiredTimestamp(op, "timestamp", msg.Timestamp); err != nil {
+		return err
+	}
+	if len(msg.Payload) == 0 {
+		return validationError(op, "payload is required")
+	}
+	if len(msg.Payload) > maxInner {
+		return validationError(op, fmt.Sprintf("payload exceeds %d-byte limit", maxInner))
+	}
+	return requiredJSON(op, "payload", msg.Payload)
 }
 
 func resolveSubscriptionOptions(opts ...SubscriptionOption) (SubscriptionOptions, error) {

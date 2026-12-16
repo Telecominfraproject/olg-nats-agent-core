@@ -1001,6 +1001,10 @@ func TestWithReconnectHandlerPanicSafety(t *testing.T) {
 		caughtErr = err
 	}
 
+	errCh := make(chan error, 1)
+	sink = func(err error) {
+		errCh <- err
+	}
 	handler := func() {
 		panic(panicMsg)
 	}
@@ -1016,11 +1020,97 @@ func TestWithReconnectHandlerPanicSafety(t *testing.T) {
 	// This function must run to completion without panicking.
 	client.onSessionReconnected()
 
-	if caughtErr == nil {
-		t.Fatal("expected panic to be reported to error sink, got nil error")
+	select {
+	case caughtErr = <-errCh:
+	case <-time.After(1 * time.Second):
+		t.Fatal("expected panic to be reported to error sink, timed out")
 	}
 
 	expectedMsg := "reconnect handler panicked: simulated database reconnect failure"
+	if caughtErr.Error() != expectedMsg {
+		t.Fatalf("expected error message %q, got %q", expectedMsg, caughtErr.Error())
+	}
+}
+
+func TestWithDisconnectHandlerOption(t *testing.T) {
+	fired := false
+	handler := func() {
+		fired = true
+	}
+
+	client, err := New(testConfig(), WithDisconnectHandler(handler))
+	if err != nil {
+		t.Fatalf("New returned unexpected error: %v", err)
+	}
+
+	if client.options.disconnectHandler == nil {
+		t.Fatal("expected disconnectHandler option to be stored on client")
+	}
+
+	client.callbacksEnabled.Store(true)
+	client.onSessionDisconnected()
+
+	if !fired {
+		t.Fatal("expected disconnect handler to be fired")
+	}
+}
+
+func TestWithDisconnectHandler_CallbacksDisabled(t *testing.T) {
+	fired := false
+	handler := func() {
+		fired = true
+	}
+
+	client, err := New(testConfig(), WithDisconnectHandler(handler))
+	if err != nil {
+		t.Fatalf("New returned unexpected error: %v", err)
+	}
+
+	client.callbacksEnabled.Store(false)
+	client.onSessionDisconnected()
+
+	if fired {
+		t.Fatal("expected disconnect handler not to fire when callbacks are disabled")
+	}
+}
+
+func TestWithDisconnectHandler_NoHandlerRegistered(t *testing.T) {
+	client, err := New(testConfig())
+	if err != nil {
+		t.Fatalf("New returned unexpected error: %v", err)
+	}
+
+	client.callbacksEnabled.Store(true)
+	client.onSessionDisconnected()
+}
+
+func TestWithDisconnectHandlerPanicSafety(t *testing.T) {
+	panicMsg := "simulated disconnect handler panic"
+	var caughtErr error
+	errCh := make(chan error, 1)
+	sink := func(err error) {
+		errCh <- err
+	}
+
+	handler := func() {
+		panic(panicMsg)
+	}
+
+	client, err := New(testConfig(), WithDisconnectHandler(handler), WithErrorSink(sink))
+	if err != nil {
+		t.Fatalf("New returned unexpected error: %v", err)
+	}
+
+	client.callbacksEnabled.Store(true)
+	client.onSessionDisconnected()
+
+	select {
+	case caughtErr = <-errCh:
+	case <-time.After(1 * time.Second):
+		t.Fatal("expected panic to be reported to error sink, timed out")
+	}
+
+	expectedMsg := "disconnect handler panicked: simulated disconnect handler panic"
 	if caughtErr.Error() != expectedMsg {
 		t.Fatalf("expected error message %q, got %q", expectedMsg, caughtErr.Error())
 	}
